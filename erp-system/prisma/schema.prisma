@@ -1,0 +1,290 @@
+// Prisma schema — Integrated ERP + MES + Finance for an automotive seat maker.
+//
+// DEV uses SQLite (provider below) for zero-setup local runs.
+// SQLite does NOT support native enums, so "enum-like" columns are stored as
+// String. Allowed values are documented inline and enforced via the TypeScript
+// enums in src/lib/enums.ts plus zod validation at the app boundary.
+//
+// To target PostgreSQL in production: change provider to "postgresql" and set
+// DATABASE_URL accordingly. The String columns work unchanged; you may
+// optionally promote them to real Postgres enums later.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Auth & users
+// ---------------------------------------------------------------------------
+
+// role: ADMIN | PLANNER | PURCHASING | FINANCE | SUPPLIER  (see RoleEnum)
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String
+  active       Boolean  @default(true)
+  // Set only for role = SUPPLIER: ties the portal login to one supplier.
+  supplierId   String?
+  supplier     Supplier? @relation(fields: [supplierId], references: [id])
+  sessions     Session[]
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([role])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// Master data: parts, BOM, customers, suppliers, mapping, inventory
+// ---------------------------------------------------------------------------
+
+// type: FINISHED | SUB_ASSEMBLY | COMPONENT | RAW_MATERIAL  (see PartType)
+model Part {
+  id            String   @id @default(cuid())
+  partNumber    String   @unique
+  name          String
+  type          String
+  unitOfMeasure String   @default("EA")
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // BOM relations
+  bomAsParent   BomLine[] @relation("BomParent")
+  bomAsChild    BomLine[] @relation("BomChild")
+
+  inventory     Inventory?
+  supplierLinks PartSupplier[]
+  poLines       PurchaseOrderLine[]
+  demands       CustomerDemand[]
+  workOrders    WorkOrder[]
+}
+
+// One edge of the multi-level BOM tree: parent consumes `quantityPer` of child.
+model BomLine {
+  id           String  @id @default(cuid())
+  parentPartId String
+  childPartId  String
+  quantityPer  Float
+  scrapFactor  Float   @default(0) // fraction, e.g. 0.02 = 2% scrap
+  parentPart   Part    @relation("BomParent", fields: [parentPartId], references: [id], onDelete: Cascade)
+  childPart    Part    @relation("BomChild", fields: [childPartId], references: [id], onDelete: Cascade)
+
+  @@unique([parentPartId, childPartId])
+  @@index([parentPartId])
+  @@index([childPartId])
+}
+
+model Customer {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  name      String
+  contact   String?
+  email     String?
+  phone     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  demands   CustomerDemand[]
+}
+
+// status: OPEN | PLANNED | IN_PRODUCTION | FULFILLED | CANCELLED  (DemandStatus)
+model CustomerDemand {
+  id         String   @id @default(cuid())
+  customerId String
+  partId     String
+  quantity   Float
+  dueDate    DateTime
+  status     String   @default("OPEN")
+  notes      String?
+  customer   Customer @relation(fields: [customerId], references: [id])
+  part       Part     @relation(fields: [partId], references: [id])
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([status])
+}
+
+// paymentTerms: NET_30 | NET_60 | NET_90 | EOM_30 | EOM_60  (PaymentTerms)
+model Supplier {
+  id                 String   @id @default(cuid())
+  code               String   @unique
+  name               String
+  contact            String?
+  email              String?
+  phone              String?
+  paymentTerms       String   @default("NET_30")
+  defaultLeadTimeDays Int     @default(14)
+  // Per-supplier override of reminder lead days (null = use global default).
+  reminderLeadDays   Int?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  partLinks      PartSupplier[]
+  purchaseOrders PurchaseOrder[]
+  invoices       ApInvoice[]
+  users          User[]
+}
+
+model PartSupplier {
+  id          String   @id @default(cuid())
+  partId      String
+  supplierId  String
+  unitPrice   Float
+  currency    String   @default("USD")
+  minOrderQty Float    @default(1)
+  leadTimeDays Int     @default(14)
+  isPreferred Boolean  @default(false)
+  part        Part     @relation(fields: [partId], references: [id], onDelete: Cascade)
+  supplier    Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+
+  @@unique([partId, supplierId])
+  @@index([partId])
+}
+
+model Inventory {
+  id            String   @id @default(cuid())
+  partId        String   @unique
+  onHandQty     Float    @default(0)
+  allocatedQty  Float    @default(0)
+  safetyStockQty Float   @default(0)
+  reorderPoint  Float?
+  location      String   @default("MAIN")
+  part          Part     @relation(fields: [partId], references: [id], onDelete: Cascade)
+  updatedAt     DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Purchasing
+// ---------------------------------------------------------------------------
+
+// status: DRAFT | ISSUED | CONFIRMED | PARTIALLY_RECEIVED | RECEIVED | CLOSED
+model PurchaseOrder {
+  id                  String   @id @default(cuid())
+  poNumber            String   @unique
+  supplierId          String
+  status              String   @default("DRAFT")
+  qrToken             String   @unique
+  issuedDate          DateTime?
+  expectedDeliveryDate DateTime?
+  // Supplier-portal fields:
+  supplierShipDate    DateTime?
+  confirmedAt         DateTime?
+  notes               String?
+  supplier            Supplier @relation(fields: [supplierId], references: [id])
+  lines               PurchaseOrderLine[]
+  invoices            ApInvoice[]
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([supplierId])
+  @@index([status])
+}
+
+model PurchaseOrderLine {
+  id          String   @id @default(cuid())
+  poId        String
+  partId      String
+  orderQty    Float
+  unitPrice   Float
+  lineTotal   Float
+  receivedQty Float    @default(0)
+  po          PurchaseOrder @relation(fields: [poId], references: [id], onDelete: Cascade)
+  part        Part          @relation(fields: [partId], references: [id])
+  receipts    GoodsReceipt[]
+
+  @@index([poId])
+}
+
+model GoodsReceipt {
+  id           String   @id @default(cuid())
+  poLineId     String
+  receivedQty  Float
+  receivedDate DateTime @default(now())
+  receivedBy   String
+  poLine       PurchaseOrderLine @relation(fields: [poLineId], references: [id], onDelete: Cascade)
+
+  @@index([poLineId])
+}
+
+// ---------------------------------------------------------------------------
+// MES — work orders
+// ---------------------------------------------------------------------------
+
+// status: PLANNED | RELEASED | IN_PROGRESS | COMPLETED | CANCELLED (WorkOrderStatus)
+model WorkOrder {
+  id        String   @id @default(cuid())
+  woNumber  String   @unique
+  partId    String
+  quantity  Float
+  status    String   @default("PLANNED")
+  startTime DateTime?
+  endTime   DateTime?
+  notes     String?
+  part      Part     @relation(fields: [partId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Finance — AP invoices / payables
+// ---------------------------------------------------------------------------
+
+// status: OPEN | DUE_SOON | OVERDUE | PAID  (InvoiceStatus)
+model ApInvoice {
+  id            String   @id @default(cuid())
+  invoiceNumber String   @unique
+  supplierId    String
+  poId          String?
+  amount        Float
+  currency      String   @default("USD")
+  invoiceDate   DateTime
+  dueDate       DateTime
+  status        String   @default("OPEN")
+  paidDate      DateTime?
+  supplier      Supplier @relation(fields: [supplierId], references: [id])
+  po            PurchaseOrder? @relation(fields: [poId], references: [id])
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([supplierId])
+  @@index([status])
+  @@index([dueDate])
+}
+
+// ---------------------------------------------------------------------------
+// Audit log
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actorEmail String?
+  action     String   // e.g. PART_CREATE, PO_ISSUE, RECEIPT_RECORD, INVOICE_PAY
+  entityType String   // e.g. Part, PurchaseOrder
+  entityId   String?
+  summary    String
+  metadata   String?  // JSON blob (stringified) of before/after or extra detail
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}

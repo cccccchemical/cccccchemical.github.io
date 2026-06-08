@@ -3,9 +3,14 @@ import { getCurrentUser } from "@/lib/auth";
 import { Role } from "@/lib/enums";
 import LoginForm from "./LoginForm";
 
-export default async function LoginPage() {
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ next?: string }>;
+}) {
   const user = await getCurrentUser();
   if (user) redirect(user.role === Role.SUPPLIER ? "/supplier" : "/dashboard");
+  const { next } = await searchParams;
 
   return (
     <main className="flex min-h-screen items-center justify-center px-4">
@@ -19,7 +24,7 @@ export default async function LoginPage() {
           </p>
         </div>
         <div className="card">
-          <LoginForm />
+          <LoginForm next={next} />
         </div>
         <DemoCredentials />
       </div>

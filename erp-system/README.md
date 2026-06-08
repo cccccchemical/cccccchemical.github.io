@@ -4,11 +4,24 @@ An integrated **ERP + MES + Finance** web application for a single-plant
 automotive seat manufacturer, with built-in supplier collaboration. Built per
 the specification in `erpmesfinancebuildprompt.md`.
 
-> **Status:** Module 1 of the build sequence is complete — project scaffold,
-> full database schema, session-based auth + RBAC, and realistic seed data.
-> Remaining modules (master-data CRUD, Run Planning, supplier portal, goods
-> receipt, MES, finance reminders) are scaffolded into the navigation and built
-> in order.
+> **Status:** All ten build-sequence modules are implemented and verified
+> (`tsc`, `next build`, an end-to-end engine smoke test, and HTTP auth checks
+> all pass). See "Modules" and "Testing" below.
+
+## Modules
+
+| # | Module | What it does |
+|---|--------|--------------|
+| 1 | Scaffold | Next.js + Prisma + auth/RBAC + seed |
+| 2 | Master data | Parts, BOM (multi-level, cycle-guarded), Suppliers (+ terms), Part–Supplier mapping, Inventory (+ safety stock), Customers |
+| 3 | Demand | Customer demand entry (part, qty, due date) |
+| 4 | Run Planning | BOM explosion → net vs. safety stock → preferred-supplier + MOQ → one draft PO per supplier (unique QR token) + review screen |
+| 5 | PO issuance | Issue/close/delete, per-supplier CSV + print-to-PDF order files, inline QR |
+| 6 | Supplier portal | Own-orders-only view, QR/token order access, confirm + ship actions |
+| 7 | Receiving | Goods receipts → inventory increment → PO status transitions |
+| 8 | MES | Work orders (PLANNED→RELEASED→IN_PROGRESS→COMPLETED) with BOM backflush on completion |
+| 9 | Finance | AP invoices with terms-derived due dates, pending-settlement list (待结算付款清单), daily reminder job (DUE_SOON/OVERDUE), mark-as-paid |
+| 10 | Dashboards | Cross-module KPI dashboard, audit-log viewer, user administration |
 
 ## Tech stack
 
@@ -114,6 +127,33 @@ SEAT-FD-001 (finished)
 Plus 5 suppliers with different payment terms (NET_30/60/90, EOM_30),
 part–supplier pricing with MOQs and lead times, inventory with safety stock,
 and two open customer demands (100 and 60 seats) to drive Run Planning.
+
+## Finance reminders (scheduled job)
+
+The daily reminder job recomputes each open invoice's status (OVERDUE / DUE_SOON
+within the supplier's reminder-lead window / OPEN) and notifies Finance. It is
+exposed at `GET /api/cron/reminders` and can also be triggered from the Finance
+page ("Run reminders now").
+
+- Protect the endpoint by setting `CRON_SECRET`; callers then pass
+  `?key=<secret>` or `Authorization: Bearer <secret>`.
+- Schedule it daily with your platform's scheduler (Vercel Cron, a serverless
+  scheduled function, or `node-cron`). Example crontab:
+  `0 7 * * * curl -s "https://<app>/api/cron/reminders?key=$CRON_SECRET"`
+
+## Testing
+
+```bash
+npm run db:reset                 # clean schema + seed
+npx tsx scripts/smoke.ts         # 18-check end-to-end engine test
+npx tsc --noEmit                 # type-check
+npm run build                    # full production build (all routes)
+```
+
+`scripts/smoke.ts` exercises the heart of the system without HTTP: BOM
+explosion + gross-to-net planning, per-supplier draft PO generation (unique QR
+tokens, demand marked PLANNED), payment-term due-date math, the reminder job
+(DUE_SOON/OVERDUE), and MES backflush inventory movements.
 
 ## Security & cross-cutting
 
